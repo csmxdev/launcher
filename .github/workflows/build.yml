@@ -51,7 +51,12 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - uses: android-actions/setup-android@v3
+      # The runner already ships the Android SDK; the setup-android action breaks on the new
+      # image ("Failed to find package 'tools'"), so only accept the licenses here.
+      - name: Accept Android SDK licenses
+        run: |
+          sdkmanager=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n1)
+          yes | "$sdkmanager" --licenses > /dev/null || true
 
       # No gradle wrapper in the project; install the Gradle version AGP 8.7.3 needs.
       - uses: gradle/actions/setup-gradle@v4
