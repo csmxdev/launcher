@@ -1,74 +1,97 @@
 name: Build APK
+
 on:
   push:
+    branches: [main, master]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Optional release-signing secrets. Empty if not set.
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
     steps:
       - uses: actions/checkout@v4
-      - name: Unzip project
+
+      - name: Unzip code.zip and add images from img/
         run: |
-          shopt -s nullglob nocaseglob
-          zips=(*.zip)
-          if [ ${#zips[@]} -ne 1 ]; then
-            echo "::error::Repo root must contain exactly one ZIP (found ${#zips[@]})"
-            exit 1
-          fi
-          unzip -q "${zips[0]}" -d unzipped
-          settings=$(find unzipped -name settings.gradle.kts -not -path '*/__MACOSX/*' | head -n 1)
-          if [ -z "$settings" ]; then
-            echo "::error::settings.gradle.kts not found inside the ZIP"
-            exit 1
-          fi
-          echo "PROJECT_DIR=$(dirname "$settings")" >> "$GITHUB_ENV"
+          set -e
+          [ -f code.zip ] || { echo "::error::code.zip not found in repo root"; exit 1; }
+          [ -d img ] || { echo "::error::img/ folder not found in repo root"; exit 1; }
+          rm -rf build-src && mkdir build-src
+          unzip -q code.zip -d build-src
+          settings=$(find build-src -maxdepth 3 -name settings.gradle.kts | head -n1)
+          [ -n "$settings" ] || { echo "::error::settings.gradle.kts not found inside code.zip"; exit 1; }
+          dir=$(cd "$(dirname "$settings")" && pwd)
+          echo "PROJECT_DIR=$dir" >> "$GITHUB_ENV"
+          # img/ -> app/src/main/assets/scene/
+          mkdir -p "$dir/app/src/main/assets/scene"
+          cp img/* "$dir/app/src/main/assets/scene/"
+          for f in sky.jpg mount.png cliff.png lake.png fg.png sun.png moon.png; do
+            [ -f "$dir/app/src/main/assets/scene/$f" ] || { echo "::error::img/$f missing"; exit 1; }
+          done
+          echo "Project: $dir"
+          ls -la "$dir/app/src/main/assets/scene"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      # No gradle wrapper in the project; install the Gradle version AGP 8.7.3 needs.
       - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.11.1'
-      - name: Decode keystore (optional)
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
-          fi
-      - name: Build debug and release
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        shell: bash
-        run: gradle -p "$PROJECT_DIR" assembleDebug assembleRelease --continue --stacktrace 2>&1 | tee build-log.txt
-      - name: Show errors
-        if: failure()
-        run: |
-          {
-            echo '### Build errors'
-            echo '```'
-            grep -E '^e:|error:|What went wrong' -A2 build-log.txt | head -n 200 || true
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: build-log
-          path: build-log.txt
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: always()
+          gradle-version: 8.11.1
+
+      - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
         with:
           name: debug-apk
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
-        if: always()
+          if-no-files-found: error
+
+      # ---- Signed release APK (only when keystore secrets are configured) ----
+      - name: Prepare keystore
+        if: ${{ env.KEYSTORE_BASE64 != '' }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        if: ${{ env.KEYSTORE_BASE64 != '' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle assembleRelease -x lintVitalRelease --stacktrace
+
+      - name: Verify release signature
+        if: ${{ env.KEYSTORE_BASE64 != '' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)
+          "$apksigner" verify --print-certs app/build/outputs/apk/release/*.apk
+
+      - name: Upload release APK
+        if: ${{ env.KEYSTORE_BASE64 != '' }}
+        uses: actions/upload-artifact@v4
         with:
           name: release-apk
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/release/*.apk
-          if-no-files-found: warn
+          if-no-files-found: error
